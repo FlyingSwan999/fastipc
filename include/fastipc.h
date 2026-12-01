@@ -236,9 +236,12 @@ namespace fastipc {
             kSocket
         };
 
-        explicit IpcFactory(IpcType type = IpcType::kDefault);
-        std::shared_ptr<IpcClient> CreateIpcClient();
-        std::shared_ptr<IpcServer> CreateIpcServer();
+        explicit IpcFactory(const IpcType& type = IpcType::kDefault);
+        std::shared_ptr<IpcClient> CreateIpcClient(const std::string& service_name, const IpcClient::StatusCallback& callback = nullptr) noexcept;
+        std::shared_ptr<IpcServer> CreateIpcServer(const std::string& service_name) noexcept;
+
+    private:
+        IpcType ipc_type_;
     };
 
 }  // namespace fastipc
