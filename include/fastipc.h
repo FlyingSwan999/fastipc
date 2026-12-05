@@ -5,8 +5,6 @@
 #include <cstddef>
 #include <cstring>
 #include <string_view>
-#include <string>
-#include <vector>
 #include <memory>
 #include <chrono>
 #include <functional>
@@ -14,29 +12,61 @@
 #include <span>
 
 // --- 跨平台字节序转换封装 ---
-#if defined(__linux__) || defined(__QNXNTO__) || defined(__ANDROID__)
-    #include <endian.h>
-    // Linux/QNX/Android 原生支持 htobe16, htobe32, htobe64, be16toh, be32toh, be64toh
-#elif defined(__APPLE__)
-    #include <libkern/OSByteOrder.h>
-    #define htobe16(x) OSSwapHostToBigInt16(x)
-    #define htobe32(x) OSSwapHostToBigInt32(x)
-    #define htobe64(x) OSSwapHostToBigInt64(x)
-    #define be16toh(x) OSSwapBigToHostInt16(x)
-    #define be32toh(x) OSSwapBigToHostInt32(x)
-    #define be64toh(x) OSSwapBigToHostInt64(x)
-#elif defined(_WIN32)
-    #include <stdlib.h>
-    // Windows 默认是小端，所以转大端就是直接字节反转
-    #define htobe16(x) _byteswap_ushort(x)
-    #define htobe32(x) _byteswap_ulong(x)
-    #define htobe64(x) _byteswap_uint64(x)
-    #define be16toh(x) _byteswap_ushort(x)
-    #define be32toh(x) _byteswap_ulong(x)
-    #define be64toh(x) _byteswap_uint64(x)
+namespace fastipc::detail {
+
+constexpr bool is_big_endian() noexcept {
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return true;
 #else
-    #error "Unsupported platform for byte order conversion"
+    return false;
 #endif
+}
+
+constexpr uint16_t byteswap_u16(uint16_t val) noexcept {
+    return static_cast<uint16_t>(((val & 0xFF00U) >> 8U) | ((val & 0x00FFU) << 8U));
+}
+
+constexpr uint32_t byteswap_u32(uint32_t val) noexcept {
+    return ((val & 0xFF000000UL) >> 24U)
+         | ((val & 0x00FF0000UL) >> 8U)
+         | ((val & 0x0000FF00UL) << 8U)
+         | ((val & 0x000000FFUL) << 24U);
+}
+
+constexpr uint64_t byteswap_u64(uint64_t val) noexcept {
+    return ((val & 0xFF00000000000000ULL) >> 56U)
+         | ((val & 0x00FF000000000000ULL) >> 40U)
+         | ((val & 0x0000FF0000000000ULL) >> 24U)
+         | ((val & 0x000000FF00000000ULL) >> 8U)
+         | ((val & 0x00000000FF000000ULL) << 8U)
+         | ((val & 0x0000000000FF0000ULL) << 24U)
+         | ((val & 0x000000000000FF00ULL) << 40U)
+         | ((val & 0x00000000000000FFULL) << 56U);
+}
+
+// host to big-endian
+constexpr uint16_t htobe16(uint16_t val) noexcept {
+    return is_big_endian() ? val : byteswap_u16(val);
+}
+constexpr uint32_t htobe32(uint32_t val) noexcept {
+    return is_big_endian() ? val : byteswap_u32(val);
+}
+constexpr uint64_t htobe64(uint64_t val) noexcept {
+    return is_big_endian() ? val : byteswap_u64(val);
+}
+
+// big-endian to host
+constexpr uint16_t be16toh(uint16_t val) noexcept {
+    return is_big_endian() ? val : byteswap_u16(val);
+}
+constexpr uint32_t be32toh(uint32_t val) noexcept {
+    return is_big_endian() ? val : byteswap_u32(val);
+}
+constexpr uint64_t be64toh(uint64_t val) noexcept {
+    return is_big_endian() ? val : byteswap_u64(val);
+}
+
+} // namespace fastipc::detail
 
 namespace fastipc {
     class IpcClient;
@@ -46,9 +76,6 @@ namespace fastipc {
 
     using RequestId = uint32_t;
     using IpcMessagePtr = std::unique_ptr<IpcMessage>;
-    using IpcTask = std::function<void()>;
-    using IpcResultCallback = std::function<void(const IpcResult&)>;
-    using IpcMessageCallback = std::function<void(const IpcMessage&)>;
 
     enum class IpcErrorCode : uint16_t {
         kSuccess = 0,
@@ -64,7 +91,10 @@ namespace fastipc {
         kQueueFull,
         kCancelled,
         kShutdown,
-        kRequestFailed
+        kRequestFailed,
+        kSubscribedAlready,
+        kSubscriptionNotFound,
+        kMessageTooLarge
     };
 
     enum class ConnectionState : uint8_t {
@@ -106,6 +136,9 @@ namespace fastipc {
                 case IpcErrorCode::kCancelled: return "Cancelled";
                 case IpcErrorCode::kShutdown: return "Shutdown";
                 case IpcErrorCode::kRequestFailed: return "Request failed";
+                case IpcErrorCode::kSubscribedAlready: return "Already subscribed";
+                case IpcErrorCode::kSubscriptionNotFound: return "Subscription not found";
+                case IpcErrorCode::kMessageTooLarge: return "Message exceeds max size";
                 default: return "Unknown error code";
             }
         }
@@ -130,7 +163,7 @@ namespace fastipc {
 
         virtual IpcErrorCode Connect(std::chrono::milliseconds timeout) noexcept = 0;
         virtual void Shutdown() noexcept = 0;
-        virtual void DisConnect() noexcept = 0;
+        virtual void Disconnect() noexcept = 0;
 
         virtual ConnectionState GetState() const noexcept = 0;
         virtual void SetStateCallback(const StateCallback& callback) noexcept = 0;
@@ -142,7 +175,7 @@ namespace fastipc {
         virtual IpcErrorCode SendOneway(IpcMessagePtr msg) noexcept = 0;
 
         virtual IpcErrorCode Subscribe(uint16_t event_id, const EventCallback& callback) noexcept = 0;
-        virtual IpcErrorCode UnSubscribe(uint16_t event_id) noexcept = 0;
+        virtual IpcErrorCode Unsubscribe(uint16_t event_id) noexcept = 0;
 
     protected:
         IpcClient() = default;
@@ -153,7 +186,8 @@ namespace fastipc {
     public:
         using RequestHandler = std::function<IpcMessagePtr(IpcMessagePtr request)>;
         using ClientConnectCallback = std::function<void(uint64_t client_id)>;
-
+        using ClientDisconnectCallback = std::function<void(uint64_t client_id)>;
+        
         IpcServer(const IpcServer&) = delete;
         IpcServer& operator=(const IpcServer&) = delete;
         virtual ~IpcServer() = default;
@@ -167,7 +201,7 @@ namespace fastipc {
         virtual IpcErrorCode PublishEventToClient(uint64_t client_id, uint16_t event_id, IpcMessagePtr event_msg) noexcept = 0;
 
         virtual void SetClientConnectCallback(const ClientConnectCallback& callback) noexcept = 0;
-        
+        virtual void SetClientDisconnectCallback(const ClientDisconnectCallback& callback) noexcept = 0;
     protected:
         IpcServer() = default;
     };
@@ -217,22 +251,33 @@ namespace fastipc {
         virtual void Reset() noexcept = 0;
     };
 
-    enum class IpcTransportType {
+    enum class IpcTransportType : uint8_t {
         kUdsSocket,
         kSharedMemory,
-        kSomeIp,
         kDefault
+    };
+
+    struct IpcFactoryConfig {
+        size_t max_message_size{4096U};
+        size_t send_queue_depth{32U};
+        size_t message_pool_count{0U};  // 0 = 不使用预分配内存池
+        uint8_t interface_version{1U};
     };
 
     class IpcFactory final
     {
     public:
-        explicit IpcFactory(const IpcTransportType& type = IpcTransportType::kDefault) noexcept : transport_type_(type) {};
+        explicit IpcFactory(IpcTransportType type = IpcTransportType::kDefault) noexcept 
+            : transport_type_(type), config_{} {};
+
+        void SetConfig(const IpcFactoryConfig& config) noexcept { config_ = config; }
+        const IpcFactoryConfig& GetConfig() const noexcept { return config_; }
         std::unique_ptr<IpcClient> CreateClient(uint16_t service_id, uint16_t instance_id) noexcept;
         std::unique_ptr<IpcServer> CreateServer(uint16_t service_id, uint16_t instance_id) noexcept;
 
     private:
         IpcTransportType transport_type_;
+        IpcFactoryConfig config_;
     };
 
 }  // namespace fastipc
